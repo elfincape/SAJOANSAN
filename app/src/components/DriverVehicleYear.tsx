@@ -7,28 +7,36 @@ import type { Driver } from '../lib/drivers';
 
 interface YearEvidence { year: number; source: string }
 interface RegistrationYears { modelYear: YearEvidence | null; manufactureYear: YearEvidence | null }
+const manufactureSource = '⑤ 형식 및 제작연월';
 
-export function DriverVehicleYear({ driverId, vehicleYear, updatedAt, yearEditable, hasRegistration, onSaved, onConflict }: {
+export function DriverVehicleYear({ driverId, vehicleYear, manufactureYear, updatedAt, yearEditable, hasRegistration, onSaved, onConflict }: {
   driverId: string;
   vehicleYear: number | null;
+  manufactureYear: number | null;
   updatedAt: string;
   yearEditable: boolean;
   hasRegistration: boolean;
-  onSaved: (year: number | null, updatedAt: string) => void;
+  onSaved: (modelYear: number | null, manufactureYear: number | null, updatedAt: string) => void;
   onConflict: () => Promise<void>;
 }) {
-  const savedYear = vehicleYear === null ? '' : String(vehicleYear);
+  const savedYear = String(vehicleYear ?? manufactureYear ?? '');
+  const savedIsManufacture = vehicleYear === null && manufactureYear !== null;
+  const savedLabel = savedIsManufacture ? `${savedYear}년 (제작연도 · ${manufactureSource})` : savedYear || '미등록';
   const [year, setYear] = useState(savedYear);
+  const [draftIsManufacture, setDraftIsManufacture] = useState(savedIsManufacture);
   const [yearBusy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
-  const [suggestions, setSuggestions] = useState<RegistrationYears | null>(null);
+  const [suggestion, setSuggestion] = useState<(YearEvidence & { isManufacture: boolean }) | null>(null);
   const [needsRefresh, setNeedsRefresh] = useState(false);
   const active = useRef(true), pending = useRef(false);
   const draftSource = useRef<'saved' | 'manual' | 'ocr'>('saved');
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   useEffect(() => {
-    if (draftSource.current === 'saved') setYear(savedYear);
-  }, [savedYear]);
+    if (draftSource.current === 'saved') {
+      setYear(savedYear);
+      setDraftIsManufacture(savedIsManufacture);
+    }
+  }, [savedYear, savedIsManufacture]);
 
   async function run(message: string, work: () => Promise<void>) {
     if (!yearEditable || pending.current) return;
@@ -43,10 +51,11 @@ export function DriverVehicleYear({ driverId, vehicleYear, updatedAt, yearEditab
 
   function read(source: () => Promise<File>) {
     return run('등록증 판독 중…', async () => {
-      setSuggestions(null);
+      setSuggestion(null);
       if (draftSource.current === 'ocr') {
         draftSource.current = 'saved';
         setYear(savedYear);
+        setDraftIsManufacture(savedIsManufacture);
       }
       const file = await source();
       validateDocumentFile(file);
@@ -58,10 +67,13 @@ export function DriverVehicleYear({ driverId, vehicleYear, updatedAt, yearEditab
       if (!active.current) return;
       if (result.modelYear === undefined || result.manufactureYear === undefined)
         throw new Error('판독 결과를 확인하지 못했습니다.');
-      setSuggestions(result);
-      setStatus(result.modelYear || result.manufactureYear
+      const evidence = result.modelYear ?? result.manufactureYear;
+      if (evidence && (!Number.isInteger(evidence.year) || evidence.year < 1900 || evidence.year > 2100))
+        throw new Error('판독 결과를 확인하지 못했습니다.');
+      setSuggestion(evidence && { ...evidence, isManufacture: result.modelYear === null });
+      setStatus(evidence
         ? '판독한 값과 출처를 등록증에서 확인해 주세요.'
-        : '등록증에서 모델연도와 제작연도를 읽지 못했습니다.');
+        : '등록증에서 연식을 읽지 못했습니다. 연도를 직접 입력해 주세요.');
     });
   }
 
@@ -90,7 +102,11 @@ export function DriverVehicleYear({ driverId, vehicleYear, updatedAt, yearEditab
       return;
     }
     return run('차량 연식 저장 중…', async () => {
-      const { data, error } = await updateCatalog<Driver>('drivers', driverId, { vehicle_model_year: value }, updatedAt);
+      const modelYear = draftIsManufacture ? null : value;
+      const manufactureYear = draftIsManufacture ? value : null;
+      const { data, error } = await updateCatalog<Driver>('drivers', driverId, {
+        vehicle_model_year: modelYear, vehicle_manufacture_year: manufactureYear,
+      }, updatedAt);
       if (error?.code === '40001') {
         if (!active.current) return;
         setNeedsRefresh(true);
@@ -99,9 +115,9 @@ export function DriverVehicleYear({ driverId, vehicleYear, updatedAt, yearEditab
         return;
       }
       if (error?.code === '42501') throw new Error('이 기사 정보를 수정할 권한이 없습니다.');
-      if (error || !data?.updated_at || data.vehicle_model_year !== value)
+      if (error || !data?.updated_at || data.vehicle_model_year !== modelYear || data.vehicle_manufacture_year !== manufactureYear)
         throw new Error('저장 결과를 확인하지 못했습니다. 다시 시도해 주세요.');
-      onSaved(value, data.updated_at);
+      onSaved(modelYear, manufactureYear, data.updated_at);
       if (!active.current) return;
       draftSource.current = 'saved';
       setStatus('차량 연식을 저장했습니다.');
@@ -114,12 +130,13 @@ export function DriverVehicleYear({ driverId, vehicleYear, updatedAt, yearEditab
       <div className="flex flex-wrap gap-2 items-end">
         <input id="f-vehicle-model-year" className="app-input w-28" inputMode="numeric" maxLength={4} placeholder="예: 2021"
           value={year} disabled={!yearEditable || yearBusy} aria-describedby="vehicle-year-help" onChange={event => {
-            draftSource.current = 'manual'; setYear(event.target.value); setStatus('');
+            draftSource.current = 'manual'; setYear(event.target.value); setDraftIsManufacture(false); setStatus('');
           }} />
-        <button type="button" className="btn btn-primary" disabled={yearBusy || needsRefresh || year === savedYear}
+        <button type="button" className="btn btn-primary" disabled={yearBusy || needsRefresh || (year === savedYear && draftIsManufacture === savedIsManufacture)}
           onClick={() => void save()}>차량 연식 저장</button>
       </div>
-      <p className="text-xs text-zinc-400">저장된 연식 {savedYear || '미등록'}</p>
+      {draftIsManufacture && <p className="text-xs text-zinc-300">입력 출처 · {manufactureSource}</p>}
+      <p className="text-xs text-zinc-400">저장된 연식 {savedLabel}</p>
       {needsRefresh && <button type="button" className="btn btn-ghost" disabled={yearBusy}
         onClick={() => void run('현재 저장된 연식을 불러오는 중…', refreshAfterConflict)}>저장된 연식 다시 읽기</button>}
       <label className="app-label" htmlFor="f-vehicle-registration-ocr">차량등록증 OCR</label>
@@ -130,21 +147,18 @@ export function DriverVehicleYear({ driverId, vehicleYear, updatedAt, yearEditab
         }} />
       {hasRegistration && <button type="button" className="btn btn-ghost" disabled={yearBusy}
         onClick={() => void readSaved()}>저장된 등록증 판독</button>}
-      {suggestions && <div className="text-xs text-zinc-300 space-y-1">
-        <p>명시된 모델연도 {suggestions.modelYear
-          ? `${suggestions.modelYear.year}년 · ${suggestions.modelYear.source}`
-          : '확인되지 않음'}</p>
-        {suggestions.modelYear && <button type="button" className="btn btn-ghost" disabled={yearBusy}
+      {suggestion && <div className="text-xs text-zinc-300 space-y-1">
+        <p>{suggestion.isManufacture ? '제작연도' : '명시된 모델연도'} {suggestion.year}년 · {suggestion.isManufacture ? manufactureSource : suggestion.source}</p>
+        <button type="button" className="btn btn-ghost" disabled={yearBusy}
           onClick={() => {
-            if (!suggestions.modelYear) return;
             draftSource.current = 'ocr';
-            setYear(String(suggestions.modelYear.year));
-            setStatus('입력한 모델연도를 확인한 뒤 저장하세요.');
-          }}>이 모델연도 입력</button>}
-        {suggestions.manufactureYear && <p>제작연도 {suggestions.manufactureYear.year}년 · {suggestions.manufactureYear.source} · 참고용</p>}
+            setYear(String(suggestion.year));
+            setDraftIsManufacture(suggestion.isManufacture);
+            setStatus('입력한 연도와 출처를 확인한 뒤 저장하세요.');
+          }}>{suggestion.isManufacture ? '이 제작연도 입력' : '이 모델연도 입력'}</button>
       </div>}
       <p id="vehicle-year-help" className="text-xs text-zinc-400">설정의 기본 API로 사진을 판독합니다. 결과를 확인해야 저장되며 선택한 사진은 새로 보관하지 않습니다.</p>
       <p className="text-xs text-zinc-300" role="status" aria-live="polite">{status}</p>
-    </> : <output id="f-vehicle-model-year">{vehicleYear ?? '미등록'}</output>}
+    </> : <output id="f-vehicle-model-year">{savedLabel}</output>}
   </section>;
 }

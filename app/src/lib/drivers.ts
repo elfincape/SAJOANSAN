@@ -5,7 +5,7 @@ import { catalogList, useErpCatalog, useErpReferenceCatalog, type CatalogEntity 
 import { oneDriveCall } from './onedrive';
 import { fetchAllRows } from './pagination';
 import type { CompanyOption } from './vehicles';
-export interface Driver { id: string; center_code?: string | null; name: string; phone: string | null; company_id: string | null; memo: string | null; health_certificate_expires_on?: string | null; vehicle_model_year?: number | null; updated_at: string | null }
+export interface Driver { id: string; center_code?: string | null; name: string; phone: string | null; company_id: string | null; memo: string | null; health_certificate_expires_on?: string | null; vehicle_model_year?: number | null; vehicle_manufacture_year?: number | null; updated_at: string | null }
 interface RouteReference { id: string; primary_driver_id: string | null; secondary_driver_id: string | null }
 export interface DocumentCheckRow { id?: string; driver_id?: string; document_type: string }
 export async function loadDrivers(center: string) {
