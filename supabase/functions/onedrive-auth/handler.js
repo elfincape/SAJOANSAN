@@ -2,7 +2,8 @@ import { handleCharter } from './charter.js';
 import { handleOperations } from './operations.js';
 import { handleBackups } from './backups.js';
 import { handlePrivateMail } from './private-mail.js';
-import { mailAiConfiguration } from '../_shared/luna.js';
+import { callLuna, mailAiConfiguration } from '../_shared/luna.js';
+import { readVehicleYear, registrationYearBody } from './driver-registration-year.js';
 import { handleApiManagement } from '../_shared/ai-providers.js';
 import { APPROVED_MAIL_TARGET } from './private-mail-policy.js';
 import { authorizeMailWork } from './private-mail-worker-auth.js';
@@ -315,7 +316,8 @@ export function makeHandler(
     if (!row) throw fail('해당 운수사에 접근할 수 없습니다.', 403);
     return row;
   }
-  const documentCatalog = env.LEGACY_COMMON_CATALOG === 'true' ? makeLegacyDocumentCatalog(db, fail) : makeDocumentCatalog(
+  const legacyDocumentCatalog = makeLegacyDocumentCatalog(db, fail);
+  const documentCatalog = env.LEGACY_COMMON_CATALOG === 'true' ? legacyDocumentCatalog : makeDocumentCatalog(
     env.ERP_DOCUMENT_CATALOG_URL || 'https://211.233.219.199:8443/', fetcher, fail,
   );
   async function erpDocumentMode() {
@@ -1039,6 +1041,13 @@ export function makeHandler(
         }))
       )
         throw fail('이 목록에 접근할 권한이 없습니다.', 403);
+      if (action === 'driver-registration-ocr') {
+        const body = await registrationYearBody(req, fail);
+        await subject({ ...user, erpDocuments: legacyDocumentCatalog }, body.driverId);
+        const settings = (await db('onedrive_settings?select=ai_defaults&id=eq.true'))[0]?.ai_defaults ?? {};
+        const vehicleYear = await readVehicleYear(body, { settings, env, fail, invoke: args => callLuna({ ...args, fetcher }) });
+        return json({ vehicleYear });
+      }
       if (action.startsWith('backups-'))
         return await handleBackups(action, req, user, {
           db,
