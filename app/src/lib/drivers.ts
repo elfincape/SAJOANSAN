@@ -5,7 +5,7 @@ import { catalogList, useErpCatalog, useErpReferenceCatalog, type CatalogEntity 
 import { oneDriveCall } from './onedrive';
 import { fetchAllRows } from './pagination';
 import type { CompanyOption } from './vehicles';
-export interface Driver { id: string; center_code?: string | null; name: string; phone: string | null; company_id: string | null; memo: string | null; health_certificate_expires_on?: string | null; updated_at: string | null }
+export interface Driver { id: string; center_code?: string | null; name: string; phone: string | null; company_id: string | null; memo: string | null; health_certificate_expires_on?: string | null; updated_at: string | null; vehicle_model_year?: number | null; erp_revision?: number }
 interface RouteReference { id: string; primary_driver_id: string | null; secondary_driver_id: string | null }
 export interface DocumentCheckRow { id?: string; driver_id?: string; document_type: string }
 export async function loadDrivers(center: string) {
@@ -16,7 +16,7 @@ export async function loadDrivers(center: string) {
       catalogList<CatalogEntity<Omit<RouteReference,'id'>>>('route', { center }),
       oneDriveCall<{documents: DocumentCheckRow[]}>('document-summary', { center }).catch(() => null),
     ]);
-    const rows = drivers.map(({fields,id}) => ({ ...fields,id }));
+    const rows = drivers.map(({fields,id,revision}) => ({ ...fields,id,erp_revision:revision }));
     return {
       rows,
       companies: companyRows.map(({fields,id}) => ({ ...fields,id })),
@@ -42,3 +42,4 @@ export async function loadDrivers(center: string) {
 }
 export function saveDriver(payload: { id?: string; center_code: string | null; name: string; phone: string | null; company_id: string | null; memo: string | null; health_certificate_expires_on?: string | null }) { return supabase.from('drivers').upsert(payload, { onConflict: 'id' }).select().single<Driver>(); }
 export function deleteDriver(center: string, id: string) { if (useLegacyCommonCatalog) return softDeleteCatalog('drivers',id); return supabase.from('drivers').delete().eq('center_code', center).eq('id', id); }
+

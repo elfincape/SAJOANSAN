@@ -4,6 +4,8 @@ import { handleBackups } from './backups.js';
 import { handlePrivateMail } from './private-mail.js';
 import { mailAiConfiguration } from '../_shared/luna.js';
 import { handleApiManagement } from '../_shared/ai-providers.js';
+import { readVehicleYear, registrationYearBody, validVehicleYear } from './driver-registration-year.js';
+import { callLuna as callRegistrationModel } from '../_shared/luna.js';
 import { APPROVED_MAIL_TARGET } from './private-mail-policy.js';
 import { authorizeMailWork } from './private-mail-worker-auth.js';
 import { makeDocumentCatalog, makeLegacyDocumentCatalog } from './erp-document-catalog.js';
@@ -988,7 +990,8 @@ export function makeHandler(
         ].includes(action),
         ['operations-list', 'operations-download', 'download', 'list', 'document-summary'].includes(action),
       );
-      if (['list','upload','download','remove','replace-company','compile-pdf','document-summary','retry-health-expiry'].includes(action)
+      const registrationYearAction = ['driver-registration-ocr', 'driver-vehicle-year'].includes(action);
+      if (['list','upload','download','remove','replace-company','compile-pdf','document-summary','retry-health-expiry','driver-registration-ocr','driver-vehicle-year'].includes(action)
           && await erpDocumentMode()) {
         erpDocuments = documentCatalog;
         driverOwner = 'subject_driver_id';
@@ -1039,6 +1042,22 @@ export function makeHandler(
         }))
       )
         throw fail('이 목록에 접근할 권한이 없습니다.', 403);
+      if (registrationYearAction) {
+        if (!erpDocuments) throw fail('기사 연식 저장 기능이 아직 활성화되지 않았습니다.', 503);
+        const body = await registrationYearBody(req, fail);
+        await subject(user, body.driverId);
+        if (action === 'driver-registration-ocr') {
+          await erpDocuments.requireVehicleYearEdit(user, body.driverId);
+          const settings = (await db('onedrive_settings?select=ai_defaults&id=eq.true'))[0]?.ai_defaults ?? {};
+          const vehicleYear = await readVehicleYear(body, { settings, env, fail, invoke: args => callRegistrationModel({ ...args, fetcher }) });
+          return json({ vehicleYear });
+        }
+        const { vehicleYear, revision, requestId } = body;
+        if ((vehicleYear !== null && !validVehicleYear(vehicleYear)) || !Number.isSafeInteger(revision) || revision < 1 ||
+            typeof requestId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId))
+          throw fail('올바른 연식과 기사 정보 버전을 확인해 주세요.', 400);
+        return json(await erpDocuments.saveVehicleYear(user, { driverId: body.driverId, vehicleYear, revision, requestId }));
+      }
       if (action.startsWith('backups-'))
         return await handleBackups(action, req, user, {
           db,
@@ -2116,3 +2135,4 @@ export function makeHandler(
     }
   };
 }
+

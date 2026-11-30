@@ -116,5 +116,29 @@ export function makeDocumentCatalog(origin, fetcher, fail) {
     }
     return { state: 'pending' };
   }
-  return { subject, list, saveHealth };
+  async function requireVehicleYearEdit(user, driverId) {
+    const response = await request(user, '/driver-vehicle-year?' + new URLSearchParams({ id: driverId }));
+    await response.body?.cancel();
+    if (response.ok) return;
+    if ([401,403,404].includes(response.status)) throw fail('이 기사 정보를 수정할 권한이 없습니다.', 403);
+    throw fail('기사 수정 권한을 확인하지 못했습니다.', 502);
+  }
+  async function saveVehicleYear(user, { driverId, vehicleYear, revision, requestId }) {
+    const response = await request(user, '/driver-vehicle-year', {
+      method: 'POST',
+      body: JSON.stringify({ commandId: requestId, idempotencyKey: requestId, changes: [{
+        operation: 'patch', targetId: driverId, expectedRevision: revision,
+        fields: { kind: 'driver', vehicle_model_year: vehicleYear },
+      }] }),
+    });
+    if (response.status === 409) throw fail('다른 창에서 기사 정보가 바뀌었습니다. 저장된 값과 입력값을 비교해 다시 저장해 주세요.', 409);
+    if ([401,403,404].includes(response.status)) throw fail('이 기사 정보를 수정할 권한이 없습니다.', 403);
+    if (!response.ok) throw fail('연식을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.', 502);
+    const receipt = await response.json();
+    const target = receipt.targets?.find(target => target.id === driverId);
+    if (!target || !Number.isSafeInteger(target.revision)) throw fail('연식 저장 결과를 확인하지 못했습니다. 목록을 새로 읽어 주세요.', 502);
+    return { vehicleYear, revision: target.revision };
+  }
+  return { subject, list, saveHealth, requireVehicleYearEdit, saveVehicleYear };
 }
+
