@@ -10,17 +10,20 @@ export function DriverVehicleYear({ driverId, vehicleYear, revision, yearEditabl
   yearEditable: boolean;
   hasRegistration: boolean;
   onSaved: (year: number | null, revision: number) => void;
-  onConflict: () => void;
+  onConflict: () => Promise<void>;
 }) {
-  const [year, setYear] = useState(vehicleYear === null ? '' : String(vehicleYear));
+  const savedYear = vehicleYear === null ? '' : String(vehicleYear);
+  const [year, setYear] = useState(savedYear);
   const [yearBusy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
-  const active = useRef(true), pending = useRef(false), changed = useRef(false);
+  const [needsRefresh, setNeedsRefresh] = useState(false);
+  const active = useRef(true), pending = useRef(false);
+  const draftSource = useRef<'saved' | 'manual' | 'ocr'>('saved');
   const request = useRef<{ year: number | null; revision: number; id: string } | null>(null);
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   useEffect(() => {
-    if (!changed.current) setYear(vehicleYear === null ? '' : String(vehicleYear));
-  }, [vehicleYear]);
+    if (draftSource.current === 'saved') setYear(savedYear);
+  }, [savedYear]);
 
   async function run(message: string, work: () => Promise<void>) {
     if (!yearEditable || pending.current) return;
@@ -29,13 +32,16 @@ export function DriverVehicleYear({ driverId, vehicleYear, revision, yearEditabl
     catch (error) {
       if (!active.current) return;
       setStatus(error instanceof Error ? error.message : '처리하지 못했습니다.');
-      if ((error as { status?: number })?.status === 409) onConflict();
     }
     finally { pending.current = false; if (active.current) setBusy(false); }
   }
 
   function read(source: () => Promise<File>) {
     return run('등록증 판독 중…', async () => {
+      if (draftSource.current === 'ocr') {
+        draftSource.current = 'saved';
+        setYear(savedYear);
+      }
       const file = await source();
       validateDocumentFile(file);
       const encoded = await prepareVisionImage(await readImageWithoutCrop(file));
@@ -50,7 +56,7 @@ export function DriverVehicleYear({ driverId, vehicleYear, revision, yearEditabl
       }
       if (!Number.isInteger(result.vehicleYear) || result.vehicleYear < 1900 || result.vehicleYear > 2100)
         throw new Error('판독 결과를 확인하지 못했습니다.');
-      changed.current = true;
+      draftSource.current = 'ocr';
       setYear(String(result.vehicleYear));
       setStatus('등록증과 연식이 맞는지 확인한 뒤 저장하세요.');
     });
@@ -66,7 +72,15 @@ export function DriverVehicleYear({ driverId, vehicleYear, revision, yearEditabl
     });
   }
 
+  async function refreshAfterConflict() {
+    await onConflict();
+    if (!active.current) return;
+    setNeedsRefresh(false);
+    setStatus('다른 곳에서 기사 정보가 바뀌었습니다. 저장된 연식과 입력값을 비교한 후 다시 저장해 주세요.');
+  }
+
   function save() {
+    if (needsRefresh) return;
     const value = year === '' ? null : Number(year);
     if (value !== null && (!/^\d{4}$/.test(year) || value < 1900 || value > 2100)) {
       setStatus('차량 연식을 네 자리로 입력해 주세요.');
@@ -75,14 +89,24 @@ export function DriverVehicleYear({ driverId, vehicleYear, revision, yearEditabl
     return run('차량 연식 저장 중…', async () => {
       if (request.current?.year !== value || request.current.revision !== revision)
         request.current = { year: value, revision, id: crypto.randomUUID() };
-      const result = await oneDriveCall<{ vehicleYear: number | null; revision: number }>(
-        'driver-vehicle-year', { driverId, vehicleYear: value, revision, requestId: request.current.id }, false, 30_000,
-      );
+      let result: { vehicleYear: number | null; revision: number };
+      try {
+        result = await oneDriveCall(
+          'driver-vehicle-year', { driverId, vehicleYear: value, revision, requestId: request.current.id }, false, 30_000,
+        );
+      } catch (error) {
+        if ((error as { status?: number })?.status !== 409) throw error;
+        if (!active.current) return;
+        setNeedsRefresh(true);
+        setStatus('현재 저장된 연식을 불러오는 중…');
+        await refreshAfterConflict();
+        return;
+      }
       if (!Number.isSafeInteger(result.revision) || result.vehicleYear !== value)
         throw new Error('저장 결과를 확인하지 못했습니다. 목록을 다시 읽어 주세요.');
       onSaved(value, result.revision);
       if (!active.current) return;
-      changed.current = false;
+      draftSource.current = 'saved';
       setStatus('차량 연식을 저장했습니다.');
     });
   }
@@ -93,11 +117,14 @@ export function DriverVehicleYear({ driverId, vehicleYear, revision, yearEditabl
       <div className="flex flex-wrap gap-2 items-end">
         <input id="f-vehicle-model-year" className="app-input w-28" inputMode="numeric" maxLength={4} placeholder="예: 2021"
           value={year} disabled={!yearEditable || yearBusy} aria-describedby="vehicle-year-help" onChange={event => {
-            changed.current = true; setYear(event.target.value); setStatus('');
+            draftSource.current = 'manual'; setYear(event.target.value); setStatus('');
           }} />
-        <button type="button" className="btn btn-primary" disabled={yearBusy || year === (vehicleYear === null ? '' : String(vehicleYear))}
+        <button type="button" className="btn btn-primary" disabled={yearBusy || needsRefresh || year === savedYear}
           onClick={() => void save()}>차량 연식 저장</button>
       </div>
+      <p className="text-xs text-zinc-400">저장된 연식 {savedYear || '미등록'}</p>
+      {needsRefresh && <button type="button" className="btn btn-ghost" disabled={yearBusy}
+        onClick={() => void run('현재 저장된 연식을 불러오는 중…', refreshAfterConflict)}>저장된 연식 다시 읽기</button>}
       <label className="app-label" htmlFor="f-vehicle-registration-ocr">차량등록증 OCR</label>
       <input id="f-vehicle-registration-ocr" type="file" className="app-input" accept="image/jpeg,image/png,image/webp"
         disabled={!yearEditable || yearBusy} onChange={event => {

@@ -193,7 +193,15 @@ function DriversContent() {
               ) }));
               notifyLinkedRecordSaved();
             }}
-            onConflict={() => { void reload(); }}
+            onConflict={async () => {
+              const latest = await catalogDetail<Pick<Driver, 'vehicle_model_year'>>('driver', selectedRow.id, catalogScope);
+              if (latest.kind !== 'driver' || latest.id !== selectedRow.id || latest.deletedAt || !Number.isSafeInteger(latest.revision))
+                throw new Error('저장된 연식을 다시 불러오지 못했습니다.');
+              setData(previous => ({ ...previous, rows: previous.rows.map(row =>
+                row.id === latest.id && (row.erp_revision ?? 0) <= latest.revision
+                  ? { ...row, vehicle_model_year: latest.fields.vehicle_model_year, erp_revision: latest.revision } : row
+              ) }));
+            }}
           />}
           {!linkedId ? <><div className="driver-storage-settings px-4 py-3 border-t border-zinc-700"><p id="onedrive-status" className="driver-storage-status" role="status">{connection}</p><details><summary>OneDrive 연결 및 저장 폴더 설정</summary><div className="driver-storage-controls"><button type="button" id="onedrive-connect" className={`btn btn-ghost${profile.role === 'admin' ? '' : ' hidden'}`} disabled={connecting} onClick={async () => { setConnecting(true); try { await connectOneDrive(); } catch (error) { setConnection(error instanceof Error ? error.message : String(error)); setConnecting(false); } }}>OneDrive 연결 / 재연결</button>
             {(['archive', 'pdf'] as const).map(kind => <span key={kind} style={{ display: 'contents' }}><button type="button" id={`onedrive-${kind}-config`} className={`btn btn-ghost${profile.role === 'admin' ? '' : ' hidden'}`} onClick={() => { setFolderForms(previous => ({ ...previous, [kind]: !previous[kind] })); requestAnimationFrame(() => (kind === 'archive' ? archiveInput : pdfInput).current?.focus()); }}>{kind === 'archive' ? '삭제 보관 폴더 설정' : 'PDF 저장 폴더 설정'}</button><div id={`onedrive-${kind}-form`} className={`${folderForms[kind] ? '' : 'hidden '}mt-2 space-y-2`}><label htmlFor={`onedrive-${kind}-url`} className="app-label">{kind === 'archive' ? '삭제 보관 폴더 공유 링크' : '인허가 PDF 저장 폴더 공유 링크'}</label><input ref={kind === 'archive' ? archiveInput : pdfInput} id={`onedrive-${kind}-url`} type="url" className="app-input" autoComplete="off" value={folderUrls[kind]} onChange={event => setFolderUrls(previous => ({ ...previous, [kind]: event.target.value }))} /><button type="button" id={`onedrive-${kind}-save`} className="btn btn-primary" disabled={folderBusy[kind]} onClick={() => void saveFolder(kind)}>{kind === 'archive' ? '보관 폴더 저장' : 'PDF 폴더 저장'}</button><p id={`onedrive-${kind}-result`} className="text-xs text-zinc-300" role="status">{folderStatus[kind]}</p></div></span>)}
