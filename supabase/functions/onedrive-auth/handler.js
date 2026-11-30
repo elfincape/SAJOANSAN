@@ -1045,8 +1045,7 @@ export function makeHandler(
         const body = await registrationYearBody(req, fail);
         await subject({ ...user, erpDocuments: legacyDocumentCatalog }, body.driverId);
         const settings = (await db('onedrive_settings?select=ai_defaults&id=eq.true'))[0]?.ai_defaults ?? {};
-        const vehicleYear = await readVehicleYear(body, { settings, env, fail, invoke: args => callLuna({ ...args, fetcher }) });
-        return json({ vehicleYear });
+        return json(await readVehicleYear(body, { settings, env, fail, invoke: args => callLuna({ ...args, fetcher }) }));
       }
       if (action.startsWith('backups-'))
         return await handleBackups(action, req, user, {
