@@ -12,6 +12,8 @@ import '../styles/driver-documents.css';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AdminPage, useAdminPage } from '../components/AdminPage';
 import { DriverDocuments } from '../components/DriverDocuments';
+import { DriverVehicleYear } from '../components/DriverVehicleYear';
+import { readCatalog } from '../lib/catalog-scope';
 import { useFeedback } from '../components/useFeedback';
 import { deleteDriver, loadDrivers, saveDriver } from '../lib/drivers';
 import { catalogDetail, erpCourseHref, useErpReferenceCatalog } from '../lib/erp-course-catalog';
@@ -181,6 +183,28 @@ function DriversContent() {
           <ChangeReview fields={[{ label: '이름', before: selectedRow?.name, after: draft.name }, { label: '연락처', before: selectedRow?.phone, after: draft.phone }, { label: '운수사', before: companyById.get(selectedRow?.company_id || '')?.name, after: companyById.get(draft.company)?.name }, { label: '비고', before: selectedRow?.memo, after: draft.memo }, ...(data.healthSchemaReady ? [{ label: '보건증 만료일', before: selectedRow?.health_certificate_expires_on, after: draft.expiry }] : [])]} />
           <form data-permission-action="edit" id="form" className="p-4 space-y-3" noValidate onSubmit={event => { event.preventDefault(); void save(); }}><fieldset className="editor-fields space-y-3" disabled={!editable || saving}><input type="hidden" id="f-id" value={draft.id} /><div><label className="app-label" htmlFor="f-name">이름 *</label><input ref={nameInput} id="f-name" className="app-input" required value={draft.name} onChange={event => update('name', event.target.value)} /></div><div><label className="app-label" htmlFor="f-phone">연락처 (휴대폰)</label><input id="f-phone" className="app-input" placeholder="예: 010-1234-5678" value={draft.phone} onChange={event => update('phone', event.target.value)} /></div><div><label className="app-label" htmlFor="f-company">소속 운수사</label><select id="f-company" className="app-select" value={draft.company} onChange={event => update('company', event.target.value)}><option value="">선택 안 함</option>{data.companies.map(company => <option key={company.id} value={company.id}>{company.name}</option>)}</select></div><div><label className="app-label" htmlFor="f-memo">비고</label><textarea id="f-memo" rows={2} className="app-textarea" value={draft.memo} onChange={event => update('memo', event.target.value)} /></div><div><label htmlFor="f-health-expiry" className="app-label">보건증 만료일</label><input id="f-health-expiry" type="date" className="app-input" aria-describedby="health-schema-note health-expiry-help" disabled={!data.healthSchemaReady} value={draft.expiry} onChange={event => update('expiry', event.target.value)} /><p id="health-schema-note" className="text-xs text-amber-300 mt-1" role="status" aria-live="polite">{data.healthSchemaReady ? '' : '보건증 만료일 저장 준비가 필요합니다. 관리자에게 문의해 주세요.'}</p><p id="health-expiry-help" className="text-xs text-zinc-400 mt-1">한국 시간 기준 · 만료일이 오늘부터 1개월 미만이면 우선 표시됩니다.</p></div>{!linkedId && editorActions}
 </fieldset></form>
+          {!useErpReferenceCatalog && selectedRow?.updated_at && selectedRow.vehicle_model_year !== undefined && selectedRow.vehicle_manufacture_year !== undefined && <DriverVehicleYear
+            key={selectedRow.id} driverId={selectedRow.id} vehicleYear={selectedRow.vehicle_model_year} manufactureYear={selectedRow.vehicle_manufacture_year}
+            updatedAt={selectedRow.updated_at} yearEditable={editable}
+            hasRegistration={data.documents.get(selectedRow.id)?.some(row => row.document_type === 'vehicle_registration') ?? false}
+            onSaved={(year, manufactureYear, updatedAt) => {
+              setData(previous => ({ ...previous, rows: previous.rows.map(row =>
+                row.id === selectedRow.id && (!row.updated_at || row.updated_at <= updatedAt)
+                  ? { ...row, vehicle_model_year: year, vehicle_manufacture_year: manufactureYear, updated_at: updatedAt } : row
+              ) }));
+              notifyLinkedRecordSaved();
+            }}
+            onConflict={async () => {
+              const { data: latest, error } = await readCatalog<Driver>('drivers', selectedRow.id);
+              if (error || !latest?.updated_at || latest.vehicle_model_year === undefined || latest.vehicle_manufacture_year === undefined)
+                throw new Error('저장된 연식을 다시 불러오지 못했습니다.');
+              const { updated_at: updatedAt } = latest;
+              setData(previous => ({ ...previous, rows: previous.rows.map(row =>
+                row.id === latest.id && (!row.updated_at || row.updated_at <= updatedAt)
+                  ? { ...row, vehicle_model_year: latest.vehicle_model_year, vehicle_manufacture_year: latest.vehicle_manufacture_year, updated_at: updatedAt } : row
+              ) }));
+            }}
+          />}
           {!linkedId ? <><div className="driver-storage-settings px-4 py-3 border-t border-zinc-700"><p id="onedrive-status" className="driver-storage-status" role="status">{connection}</p><details><summary>OneDrive 연결 및 저장 폴더 설정</summary><div className="driver-storage-controls"><button type="button" id="onedrive-connect" className={`btn btn-ghost${profile.role === 'admin' ? '' : ' hidden'}`} disabled={connecting} onClick={async () => { setConnecting(true); try { await connectOneDrive(); } catch (error) { setConnection(error instanceof Error ? error.message : String(error)); setConnecting(false); } }}>OneDrive 연결 / 재연결</button>
             {(['archive', 'pdf'] as const).map(kind => <span key={kind} style={{ display: 'contents' }}><button type="button" id={`onedrive-${kind}-config`} className={`btn btn-ghost${profile.role === 'admin' ? '' : ' hidden'}`} onClick={() => { setFolderForms(previous => ({ ...previous, [kind]: !previous[kind] })); requestAnimationFrame(() => (kind === 'archive' ? archiveInput : pdfInput).current?.focus()); }}>{kind === 'archive' ? '삭제 보관 폴더 설정' : 'PDF 저장 폴더 설정'}</button><div id={`onedrive-${kind}-form`} className={`${folderForms[kind] ? '' : 'hidden '}mt-2 space-y-2`}><label htmlFor={`onedrive-${kind}-url`} className="app-label">{kind === 'archive' ? '삭제 보관 폴더 공유 링크' : '인허가 PDF 저장 폴더 공유 링크'}</label><input ref={kind === 'archive' ? archiveInput : pdfInput} id={`onedrive-${kind}-url`} type="url" className="app-input" autoComplete="off" value={folderUrls[kind]} onChange={event => setFolderUrls(previous => ({ ...previous, [kind]: event.target.value }))} /><button type="button" id={`onedrive-${kind}-save`} className="btn btn-primary" disabled={folderBusy[kind]} onClick={() => void saveFolder(kind)}>{kind === 'archive' ? '보관 폴더 저장' : 'PDF 폴더 저장'}</button><p id={`onedrive-${kind}-result`} className="text-xs text-zinc-300" role="status">{folderStatus[kind]}</p></div></span>)}
           </div></details></div>
