@@ -5,6 +5,9 @@ import { oneDriveCall, oneDriveDocuments } from '../lib/onedrive';
 import { updateCatalog } from '../lib/catalog-scope';
 import type { Driver } from '../lib/drivers';
 
+interface YearEvidence { year: number; source: string }
+interface RegistrationYears { modelYear: YearEvidence | null; manufactureYear: YearEvidence | null }
+
 export function DriverVehicleYear({ driverId, vehicleYear, updatedAt, yearEditable, hasRegistration, onSaved, onConflict }: {
   driverId: string;
   vehicleYear: number | null;
@@ -18,6 +21,7 @@ export function DriverVehicleYear({ driverId, vehicleYear, updatedAt, yearEditab
   const [year, setYear] = useState(savedYear);
   const [yearBusy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
+  const [suggestions, setSuggestions] = useState<RegistrationYears | null>(null);
   const [needsRefresh, setNeedsRefresh] = useState(false);
   const active = useRef(true), pending = useRef(false);
   const draftSource = useRef<'saved' | 'manual' | 'ocr'>('saved');
@@ -39,6 +43,7 @@ export function DriverVehicleYear({ driverId, vehicleYear, updatedAt, yearEditab
 
   function read(source: () => Promise<File>) {
     return run('등록증 판독 중…', async () => {
+      setSuggestions(null);
       if (draftSource.current === 'ocr') {
         draftSource.current = 'saved';
         setYear(savedYear);
@@ -47,19 +52,16 @@ export function DriverVehicleYear({ driverId, vehicleYear, updatedAt, yearEditab
       validateDocumentFile(file);
       const encoded = await prepareVisionImage(await readImageWithoutCrop(file));
       if (!active.current) return;
-      const result = await oneDriveCall<{ vehicleYear: number | null }>(
+      const result = await oneDriveCall<RegistrationYears>(
         'driver-registration-ocr', { driverId, mediaType: 'image/jpeg', data: encoded.split(',')[1] }, false, 65_000,
       );
       if (!active.current) return;
-      if (result.vehicleYear === null) {
-        setStatus('등록증에서 연식을 읽지 못했습니다. 사진을 다시 선택하거나 직접 입력해 주세요.');
-        return;
-      }
-      if (!Number.isInteger(result.vehicleYear) || result.vehicleYear < 1900 || result.vehicleYear > 2100)
+      if (result.modelYear === undefined || result.manufactureYear === undefined)
         throw new Error('판독 결과를 확인하지 못했습니다.');
-      draftSource.current = 'ocr';
-      setYear(String(result.vehicleYear));
-      setStatus('등록증과 연식이 맞는지 확인한 뒤 저장하세요.');
+      setSuggestions(result);
+      setStatus(result.modelYear || result.manufactureYear
+        ? '판독한 값과 출처를 등록증에서 확인해 주세요.'
+        : '등록증에서 모델연도와 제작연도를 읽지 못했습니다.');
     });
   }
 
@@ -128,6 +130,19 @@ export function DriverVehicleYear({ driverId, vehicleYear, updatedAt, yearEditab
         }} />
       {hasRegistration && <button type="button" className="btn btn-ghost" disabled={yearBusy}
         onClick={() => void readSaved()}>저장된 등록증 판독</button>}
+      {suggestions && <div className="text-xs text-zinc-300 space-y-1">
+        <p>명시된 모델연도 {suggestions.modelYear
+          ? `${suggestions.modelYear.year}년 · ${suggestions.modelYear.source}`
+          : '확인되지 않음'}</p>
+        {suggestions.modelYear && <button type="button" className="btn btn-ghost" disabled={yearBusy}
+          onClick={() => {
+            if (!suggestions.modelYear) return;
+            draftSource.current = 'ocr';
+            setYear(String(suggestions.modelYear.year));
+            setStatus('입력한 모델연도를 확인한 뒤 저장하세요.');
+          }}>이 모델연도 입력</button>}
+        {suggestions.manufactureYear && <p>제작연도 {suggestions.manufactureYear.year}년 · {suggestions.manufactureYear.source} · 참고용</p>}
+      </div>}
       <p id="vehicle-year-help" className="text-xs text-zinc-400">설정의 기본 API로 사진을 판독합니다. 결과를 확인해야 저장되며 선택한 사진은 새로 보관하지 않습니다.</p>
       <p className="text-xs text-zinc-300" role="status" aria-live="polite">{status}</p>
     </> : <output id="f-vehicle-model-year">{vehicleYear ?? '미등록'}</output>}
