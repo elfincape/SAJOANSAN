@@ -30,6 +30,7 @@ class Browser:
         self.pw = sync_playwright().start()
         self.browser = self.pw.chromium.launch(headless=True, args=['--disable-dev-shm-usage'])
         self.context = self.browser.new_context(locale='ko-KR', timezone_id='Asia/Seoul', viewport={'width':1280,'height':900}, accept_downloads=False)
+        self.context.route('**/*', lambda route: route.abort() if self.state.get('authenticated') and route.request.resource_type in ('image', 'media') else route.continue_())
         self.page = self.context.new_page()
         self.page.set_default_timeout(12000)
         self.known = {}
@@ -99,17 +100,23 @@ class Browser:
         raise ValueError('로그인 승인 시간이 만료됐습니다. 다시 연결해 주세요.')
 
     def room(self, rid):
+        self.check()
         if rid not in self.known:
             raise ValueError('현재 계정에서 확인한 방만 선택할 수 있습니다.')
-        self.page.goto(BASE+rid,wait_until='domcontentloaded')
-        self.page.get_by_role('button',name='파일정보',exact=True).wait_for()
+        selected=self.page.locator('a[role="tab"][aria-selected="true"]')
+        if self.page.url==BASE+rid and selected.count()==1 and selected.get_attribute('href')==rid and not self.page.get_by_role('button',name=re.compile('개 선택됨 선택 취소')).is_visible():
+            self.page.locator('.scroll_talk').evaluate('e=>{e.scrollTop=0}')
+            self.page.wait_for_timeout(150)
+        else:
+            self.page.goto(BASE+rid,wait_until='domcontentloaded',timeout=60000)
+        self.page.get_by_role('button',name='파일정보',exact=True).wait_for(timeout=30000)
         self.page.locator('main .txt').filter(has_text=re.compile(r'[\d,]+개의 파일\s*/')).wait_for(timeout=30000)
         selected=self.page.locator('a[role="tab"][aria-selected="true"]')
         if selected.get_attribute('href')!=rid or '/search' in self.page.url:
             raise ValueError('채팅방 선택 확인에 실패했습니다. 삭제하지 않습니다.')
 
     def rooms(self, offset):
-        self.page.goto(BASE+'/photo',wait_until='domcontentloaded')
+        self.page.goto(BASE+'/photo',wait_until='domcontentloaded',timeout=60000)
         self.page.get_by_role('tablist',name='채팅방 목록').wait_for()
         self.page.wait_for_function("() => [...document.querySelectorAll('a[role=\"tab\"][href^=\"/photo/\"]')].some(e=>e.getAttribute('href')!='/photo/all' && e.textContent.trim()!=='전체')",timeout=30000)
         rows=self.page.locator('a[role="tab"][href^="/photo/"]').evaluate_all("els=>els.map(e=>({id:e.getAttribute('href'),name:e.querySelector('.txt_name')?.textContent.trim()||e.textContent.trim()}))")
