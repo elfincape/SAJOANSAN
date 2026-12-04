@@ -168,7 +168,7 @@ class Handler(BaseHTTPRequestHandler):
                 if self.path=='/api/result-image':
                     frame=s.state.get('result_image')
                     return self.send(200,frame,'image/png') if frame else self.send(404,{'error':'완료 화면이 없습니다.'})
-                return self.send(200,{key:value for key,value in s.state.items() if key not in ('challenge_image','result_image')})
+                return self.send(200,{key:value for key,value in s.state.items() if key not in ('challenge_image','result_image')},cookie='tc_session='+s.token+'; Secure; HttpOnly; SameSite=Strict; Path=/api/talkcloud; Max-Age=3600')
         return self.send(404,{'error':'관리허브에서 이용하세요.'})
 
     def do_POST(self):

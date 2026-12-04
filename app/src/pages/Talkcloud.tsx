@@ -23,6 +23,7 @@ function Content() {
       const { data: { session } } = await supabase.auth.getSession();
       if (!valid || session?.user.id !== profile.id) throw new Error('관리허브 로그인이 필요합니다.');
       const response = await fetch('/api/talkcloud/' + path, {
+        signal: AbortSignal.timeout(20000),
         method: body === undefined ? 'GET' : 'POST',
         headers: { Authorization: 'Bearer ' + session.access_token, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         body: body === undefined ? undefined : JSON.stringify(body),

@@ -1,6 +1,6 @@
 const $=id=>document.getElementById(id);
 let rooms=[],offset=0,selection=new Map(),polling=false,busy=false,challengeVersion=0,authenticated=false,resultVersion;
-async function api(path,body){const r=await parent.talkcloudRequest(path,body);const data=await r.json();if(!r.ok)throw Error(data.error||'요청 실패');return data;}
+async function api(path,body){const r=await parent.talkcloudRequest(path,body);const data=await r.json().catch(()=>null);if(!r.ok||!data||typeof data!=='object')throw Object.assign(Error(data?.error||'서버 응답을 확인하지 못했습니다.'),{status:r.status});return data;}
 let challengeUrl='';
 async function showChallenge(version){const response=await parent.talkcloudRequest('challenge?v='+version);if(!response.ok)throw Error('QR 화면을 불러오지 못했습니다.');const blob=await response.blob();if(challengeUrl)URL.revokeObjectURL(challengeUrl);challengeUrl=URL.createObjectURL(blob);$('challenge-screen').src=challengeUrl;}
 
@@ -32,7 +32,34 @@ function render(){
   $('prev').disabled=offset===0||busy;$('next').disabled=rooms.length<20||busy;
 }
 async function run(action){try{await action();}catch(e){say(e.message);}}
-async function monitor(){if(polling)return;polling=true;try{while(true){const s=await api('state');busy=s.busy;authenticated=s.authenticated;resultVersion=s.result_version||0;say(s.message);$('verification').hidden=!s.challenge;if(s.challenge&&challengeVersion!==s.challenge.version){challengeVersion=s.challenge.version;await showChallenge(challengeVersion);}if(!s.challenge)challengeVersion=0;$('logout').hidden=false;$('cancel').hidden=!s.busy;$('login').hidden=s.phase!=='idle';$('workspace').hidden=!s.authenticated;for(const id of ['refresh','mode','from','to'])$(id).disabled=s.busy;if(s.rooms){rooms=s.rooms;render();}changed();if(s.phase==='failed'){const message=s.message;await api('logout',{});$('login').hidden=false;$('logout').hidden=true;say(message);break;}if(s.phase==='closed')break;await new Promise(r=>setTimeout(r,1500));}}catch(e){busy=false;authenticated=false;rooms=[];selection.clear();render();$('verification').hidden=true;if(challengeUrl){URL.revokeObjectURL(challengeUrl);challengeUrl='';}$('challenge-screen').removeAttribute('src');say(e.message);$('login').hidden=false;$('workspace').hidden=true;$('logout').hidden=true;}finally{polling=false;}}
+async function monitor(){
+  if(polling)return;
+  polling=true;
+  let failures=0;
+  try{
+    while(true){
+      let s;
+      try{s=await api('state');failures=0;}
+      catch(e){
+        if(e.status===401||e.status===403)throw e;
+        say('상태 확인 연결을 다시 시도하고 있습니다. 선택한 방과 날짜를 유지합니다.');
+        await new Promise(r=>setTimeout(r,Math.min(10000,1500*++failures)));
+        continue;
+      }
+      busy=s.busy;authenticated=s.authenticated;resultVersion=s.result_version||0;say(s.message);
+      $('verification').hidden=!s.challenge;
+      if(s.challenge&&challengeVersion!==s.challenge.version){await showChallenge(s.challenge.version);challengeVersion=s.challenge.version;}
+      if(!s.challenge)challengeVersion=0;
+      $('logout').hidden=false;$('cancel').hidden=!s.busy;$('login').hidden=s.phase!=='idle';$('workspace').hidden=!s.authenticated;
+      for(const id of ['refresh','mode','from','to'])$(id).disabled=s.busy;
+      if(s.rooms){rooms=s.rooms;render();}changed();
+      if(s.phase==='failed'){const message=s.message;await api('logout',{});$('login').hidden=false;$('logout').hidden=true;say(message);break;}
+      if(s.phase==='closed')break;
+      await new Promise(r=>setTimeout(r,1500));
+    }
+  }catch(e){busy=false;authenticated=false;rooms=[];selection.clear();render();$('verification').hidden=true;if(challengeUrl){URL.revokeObjectURL(challengeUrl);challengeUrl='';}$('challenge-screen').removeAttribute('src');say(e.message);$('login').hidden=false;$('workspace').hidden=true;$('logout').hidden=true;}
+  finally{polling=false;}
+}
 function applyDates(){for(const [id,r] of selection)selection.set(id,{...r,...dates()});changed();render();}
 $('from').onchange=applyDates;$('to').onchange=applyDates;
 $('mode').onchange=()=>{$('from-label').hidden=$('mode').value!=='range';applyDates();};
