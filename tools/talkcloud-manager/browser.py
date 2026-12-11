@@ -206,12 +206,12 @@ class Browser:
             raise ValueError('방의 전체 파일 수를 확인하지 못했습니다.')
         return int(match.group(1).replace(',',''))
 
-    def scan(self, rid, start, end):
+    def scan(self, rid, start, end, room=None):
         self.check()
         if rid not in self.known:
             raise ValueError('현재 계정에서 확인한 방만 선택할 수 있습니다.')
-        room=self.chats().get(rid.rsplit('/',1)[-1])
-        if not room: raise ValueError('현재 계정의 채팅방 정보를 확인하지 못했습니다.')
+        if room is None: room=self.chats().get(rid.rsplit('/',1)[-1])
+        if not room or room.get('hashedChatId')!=rid.rsplit('/',1)[-1]: raise ValueError('현재 계정의 채팅방 정보를 확인하지 못했습니다.')
         total=int(room['count'])
         params={'chatId':room['chatId'],'verticalType':'MEDIA','fetchCount':'100','joined':str(room.get('joined',True)).lower(),'direction':'DESC'}
         found={}
@@ -252,95 +252,62 @@ class Browser:
                 raise ValueError('현재 계정에서 확인한 방만 선택할 수 있습니다.')
             self.plan.append({'id':r['id'],'start':start,'end':end})
 
+    def move_to_trash(self, ids):
+        self.check()
+        if not self.api_headers or not 1<=len(ids)<=100 or len(set(ids))!=len(ids) or any(not isinstance(fid,str) or not re.fullmatch(r'[0-9a-f]{24}',fid) for fid in ids):
+            raise ValueError('휴지통 이동 대상과 연결을 확인하지 못했습니다.')
+        response=None
+        try:
+            # Kakao's web client sends TALK/MEDIA items as FILE, in batches of 100.
+            response=self.context.request.post('https://drawer-api.kakao.com/trashcan',data={'trashContents':[{'id':fid,'source':'TALK','type':'FILE'} for fid in ids]},headers={**{key:value for key,value in self.api_headers.items() if key.lower()!='cookie'},'content-type':'application/json'},timeout=30000)
+            if response.status in (401,403):
+                self.state.update(authenticated=False,phase='failed')
+                raise ValueError('카카오 연결이 만료됐습니다. QR로 다시 연결하세요.')
+            if not response.ok:
+                raise ValueError('카카오 휴지통 이동 응답을 확인하지 못했습니다.')
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError('휴지통 이동 응답이 끊겼습니다. 같은 요청을 반복하지 않습니다.') from None
+        finally:
+            if response is not None: response.dispose()
+
     def delete(self):
         if not self.plan:
             raise ValueError('삭제할 방과 날짜를 선택하세요.')
         deleted=0
         for room_index,r in enumerate(self.plan,1):
-            remaining=self.scan(r['id'],r['start'],r['end'])
+            metadata=self.chats().get(r['id'].rsplit('/',1)[-1])
+            if not metadata: raise ValueError('현재 계정의 채팅방 정보를 확인하지 못했습니다.')
+            remaining=self.scan(r['id'],r['start'],r['end'],room=metadata)
             if not remaining:
                 continue
-            self.room(r['id'])
-            restarted=False
-            while remaining:
-                self.check()
-                selected=[]
-                batch_top=None
-                seen=set()
-                progressed=time.monotonic()
-                while len(selected)<500:
+            if any(not isinstance(fid,str) or not re.fullmatch(r'[0-9a-f]{24}',fid) or not isinstance(day,str) or not r['start']<=day<=r['end'] for fid,day in remaining.items()):
+                raise ValueError('조회한 파일의 날짜와 식별자를 확인하지 못해 중단했습니다.')
+            ids=list(remaining)
+            attempted=set()
+            error=None
+            try:
+                for offset in range(0,len(ids),100):
                     self.check()
-                    cards=self.cards()
-                    before=(len(seen),len(selected))
-                    for c in cards:
-                        seen.add(c['id'])
-                        if c['id'] not in remaining or c['id'] in selected:
-                            continue
-                        m=re.fullmatch(r'(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})',c['date'] or '')
-                        if not m or date(*map(int,m.groups())).isoformat()!=remaining[c['id']]:
-                            raise ValueError('조회한 파일 정보가 변경돼 중단했습니다.')
-                        card=self.page.locator('li[data-target="talk"]').filter(has=self.page.locator('input[id="'+c['id']+'"]'))
-                        box=card.bounding_box()
-                        gallery=self.page.locator('.scroll_talk').bounding_box()
-                        if not box or not gallery or not gallery['y']+24<=box['y']+18<min(890,gallery['y']+gallery['height']):
-                            continue
-                        self.page.mouse.move(box['x']+18,box['y']+18)
-                        point=card.locator('label').evaluate("e=>{const r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2,hit=document.elementFromPoint(x,y);return r.width&&r.height&&e.contains(hit)?{x,y}:null}")
-                        if not point:
-                            continue
-                        self.page.mouse.click(point['x'],point['y'])
-                        if not card.locator('input').is_checked():
-                            raise ValueError('파일 선택을 확인하지 못해 중단했습니다.')
-                        if batch_top is None:
-                            batch_top=self.page.locator('.scroll_talk').evaluate('e=>Math.max(0,e.scrollTop-e.clientHeight)')
-                        selected.append(c['id'])
-                        if len(selected)>=500:
-                            break
-                    if (len(seen),len(selected))!=before:
-                        progressed=time.monotonic()
-                    if len(selected)>=500 or len(selected)==len(remaining):
-                        break
-                    bottom=self.page.locator('.scroll_talk').evaluate('e=>e.scrollTop+e.clientHeight>=e.scrollHeight-2')
-                    if bottom and selected and time.monotonic()-progressed>3:
-                        break
-                    if time.monotonic()-progressed>60:
-                        if bottom:
-                            break
-                        raise ValueError(f'파일 선택이 60초간 진행되지 않아 중단했습니다. 확인된 이동: {deleted:,}개')
-                    self.state.update(message=f'방 {room_index}/{len(self.plan)} · {self.known[r["id"]]} · 선택 {len(selected):,}개 / 남은 대상 {len(remaining):,}개 · 이동 완료 {deleted:,}개')
-                    self.scroll()
-                if not selected:
-                    if not restarted:
-                        self.room(r['id'])
-                        restarted=True
-                        continue
-                    raise ValueError(f'조회한 파일을 다시 찾지 못해 중단했습니다. 확인된 이동: {deleted:,}개')
-                label=self.page.get_by_role('button',name=re.compile('개 선택됨 선택 취소')).inner_text()
-                if int(re.search(r'[\d,]+',label).group().replace(',',''))!=len(selected):
-                    raise ValueError('선택 수가 일치하지 않아 삭제하지 않습니다.')
-                if self.page.locator('a[role="tab"][aria-selected="true"]').get_attribute('href')!=r['id']:
-                    raise ValueError('채팅방이 바뀌어 삭제하지 않습니다.')
-                expected=self.file_count()-len(selected)
-                self.check()
-                self.page.get_by_role('link',name='삭제하기',exact=True).click()
-                self.page.get_by_text('선택한 파일을 휴지통으로 이동하시겠습니까?',exact=False).wait_for()
-                self.check()
-                self.page.get_by_role('button',name='확인',exact=True).click()
-                self.page.get_by_role('button',name=re.compile('개 선택됨 선택 취소')).wait_for(state='hidden',timeout=60000)
-                try:
-                    self.page.wait_for_function("({expected,ids})=>{const text=document.querySelector('main')?.innerText||'',m=text.match(/([\\d,]+)개의 파일/);return m&&Number(m[1].replaceAll(',',''))===expected&&!ids.some(id=>document.getElementById(id))}",arg={'expected':expected,'ids':selected},timeout=20000)
-                except PlaywrightTimeoutError:
-                    present=self.scan(r['id'],'0001-01-01','9999-12-31')
-                    if set(present).intersection(selected):
-                        raise ValueError(f'일부 파일의 삭제를 확인하지 못해 중단했습니다. 이전 확인 완료: {deleted:,}개')
-                for fid in selected:
-                    remaining.pop(fid)
-                deleted+=len(selected)
-                restarted=False
-                self.state.update(message=f'방 {room_index}/{len(self.plan)} · 사진·동영상 {deleted:,}개 휴지통 이동 확인 완료')
-                if remaining:
-                    self.page.locator('.scroll_talk').evaluate('(e,top)=>{e.scrollTop=Math.min(top,e.scrollHeight-e.clientHeight)}',batch_top)
-                    self.page.wait_for_timeout(150)
+                    batch=ids[offset:offset+100]
+                    attempted.update(batch)
+                    self.move_to_trash(batch)
+                    self.state.update(message=f'방 {room_index}/{len(self.plan)} · {self.known[r["id"]]} · 휴지통 이동 요청 {len(attempted):,}/{len(ids):,}개 · 이전 확인 완료 {deleted:,}개')
+            except ValueError as caught:
+                error=caught
+            if self.cancelled.is_set() or self.state.get('authenticated') is False:
+                raise ValueError(f'{error or "작업이 중지됐습니다."} 이전 확인 완료: {deleted:,}개')
+            try:
+                current=self.chats().get(r['id'].rsplit('/',1)[-1])
+                present=self.scan(r['id'],'0001-01-01','9999-12-31',room=current or {**metadata,'count':'0'})
+            except ValueError:
+                raise ValueError(f'휴지통 이동 결과를 확인하지 못해 중단했습니다. 이전 확인 완료: {deleted:,}개') from None
+            deleted+=len(attempted.difference(present))
+            left=len(set(ids).intersection(present))
+            if error or left:
+                raise ValueError(f'{error or "일부 파일의 이동을 확인하지 못했습니다."} 확인된 이동: {deleted:,}개 · 해당 방의 남은 대상: {left:,}개')
+            self.state.update(message=f'방 {room_index}/{len(self.plan)} · 사진·동영상 {deleted:,}개 휴지통 이동 확인 완료')
         self.plan=[]
         self.state.pop('preview',None)
         self.state.update(message=f'완료 · 사진·동영상 {deleted:,}개를 휴지통으로 이동했습니다.')
