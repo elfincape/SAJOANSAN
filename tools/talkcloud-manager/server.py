@@ -7,6 +7,7 @@ import time
 import traceback
 import hashlib
 import urllib.request
+from urllib.error import HTTPError
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -38,6 +39,7 @@ class Session:
         try:
             while not self.closed:
                 if time.monotonic()-self.touched>self.idle_timeout:
+                    print(f'Session closed: idle timeout {self.idle_timeout}s',flush=True)
                     break
                 try:
                     action,payload=self.commands.get(timeout=1)
@@ -67,6 +69,7 @@ class Session:
                         elif action=='trash': browser.trash()
                         elif action=='empty-trash': browser.empty_trash()
                 except ValueError as error:
+                    print(f'{action}: ValueError ({error})',flush=True)
                     self.state.update(message=str(error))
                     if browser:
                         browser.plan=[]
@@ -101,6 +104,7 @@ class Session:
 
 class Handler(BaseHTTPRequestHandler):
     def authenticate(self):
+        self.auth_status=401
         authorization=self.headers.get('Authorization','')
         if not authorization.startswith('Bearer ') or len(authorization)>8192:
             return False
@@ -115,13 +119,16 @@ class Handler(BaseHTTPRequestHandler):
             with urllib.request.urlopen(request,timeout=8) as response:
                 user=json.load(response)
             self.user_id=user['id']
-            if not isinstance(self.user_id,str) or not self.user_id: return False
+            if not isinstance(self.user_id,str) or not self.user_id: raise ValueError('Invalid authentication response')
             with lock:
                 now=time.monotonic()
                 for expired in [k for k,v in auth_cache.items() if v[1]<=now]: auth_cache.pop(expired,None)
                 if len(auth_cache)<100: auth_cache[key]=(self.user_id,now+15)
             return True
-        except Exception:
+        except Exception as error:
+            if not isinstance(error,HTTPError) or error.code not in (401,403):
+                self.auth_status=503
+                print('Authentication upstream unavailable: '+type(error).__name__,flush=True)
             return False
 
     def setup(self):
@@ -156,7 +163,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.path=urlsplit(self.path).path
         if self.path=='/health': return self.send(200,{'ok':True})
-        if not self.authenticate(): return self.send(401,{'error':'관리허브 로그인이 필요합니다.'})
+        if not self.authenticate(): return self.send(self.auth_status,{'error':'관리허브 로그인이 필요합니다.' if self.auth_status==401 else '인증 서버 응답이 지연되고 있습니다. 연결을 다시 확인합니다.'})
         if self.path=='/api/availability': return self.send(200,{'available':session is None})
         if self.path in ('/api/state','/api/challenge','/api/result-image'):
             with lock:
@@ -173,7 +180,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global session
-        if not self.authenticate(): return self.send(401,{'error':'관리허브 로그인이 필요합니다.'})
+        if not self.authenticate(): return self.send(self.auth_status,{'error':'관리허브 로그인이 필요합니다.' if self.auth_status==401 else '인증 서버 응답이 지연되고 있습니다. 연결을 다시 확인합니다.'})
         if self.headers.get('Origin')!=ORIGIN:
             return self.send(403,{'error':'허용되지 않은 요청입니다.'})
         if self.headers.get('Content-Type','').split(';')[0]!='application/json':

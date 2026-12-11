@@ -1,7 +1,8 @@
 import re
 import time
 import queue
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlencode, urlsplit
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
 BASE = 'https://talkcloud.kakao.com'
@@ -33,6 +34,8 @@ class Browser:
         self.context.route('**/*', lambda route: route.abort() if self.state.get('authenticated') and route.request.resource_type in ('image', 'media') else route.continue_())
         self.page = self.context.new_page()
         self.page.set_default_timeout(12000)
+        self.api_headers = {}
+        self.page.on('request', self.capture_api_headers)
         self.known = {}
         self.plan = []
 
@@ -46,6 +49,51 @@ class Browser:
             self.browser.close()
         finally:
             self.pw.stop()
+
+    def capture_api_headers(self, request):
+        url=urlsplit(request.url)
+        if url.hostname=='drawer-api.kakao.com' and url.path in ('/chat/list','/v2/mediaFile/list'):
+            self.api_headers={key:value for key,value in request.all_headers().items() if key!='cookie'}
+
+    def api(self, path, params):
+        if not self.api_headers:
+            raise ValueError('카카오 목록 연결을 확인하지 못했습니다. 다시 연결하세요.')
+        for attempt in range(3):
+            self.check()
+            response=None
+            delay=1000*(attempt+1)
+            try:
+                response=self.context.request.get('https://drawer-api.kakao.com'+path+'?'+urlencode(params),headers={key:value for key,value in self.api_headers.items() if key!='cookie'},timeout=30000)
+                if response.status in (401,403):
+                    self.state.update(authenticated=False,phase='failed')
+                    raise ValueError('카카오 연결이 만료됐습니다. QR로 다시 연결하세요.')
+                if response.status==429:
+                    try: delay=min(60000,max(1000,int(response.headers.get('retry-after','2'))*1000))
+                    except ValueError: delay=2000
+                elif response.status<500:
+                    if not response.ok: raise ValueError('카카오 사진 목록을 불러오지 못했습니다.')
+                    return response.json()
+            except ValueError:
+                raise
+            except Exception:
+                if attempt==2: raise ValueError('사진 목록 연결이 지연되고 있습니다. 다시 시도하세요.') from None
+            finally:
+                if response is not None: response.dispose()
+            if attempt<2: self.page.wait_for_timeout(delay)
+        raise ValueError('카카오 사진 목록 응답이 지연되고 있습니다. 다시 시도하세요.')
+
+    def chats(self):
+        data=self.api('/chat/list',{'verticalType':'MEDIA'})
+        if not isinstance(data,dict) or data.get('hasMore') is not False or not isinstance(data.get('items'),list):
+            raise ValueError('채팅방 목록을 모두 확인하지 못했습니다. 다시 시도하세요.')
+        result={}
+        for row in data['items']:
+            if not isinstance(row,dict) or not isinstance(row.get('hashedChatId'),str) or not isinstance(row.get('chatId'),str) or not row['chatId'] or row['hashedChatId'] in result:
+                raise ValueError('채팅방 정보 형식이 변경돼 중단했습니다.')
+            if int(row['count'])<0 or int(row['size'])<0:
+                raise ValueError('채팅방 파일 수와 용량을 확인하지 못했습니다.')
+            result[row['hashedChatId']]=row
+        return result
 
     def login(self):
         self.page.goto('https://accounts.kakao.com/login/?continue=https://talkcloud.kakao.com/#login', wait_until='domcontentloaded')
@@ -122,14 +170,17 @@ class Browser:
         rows=self.page.locator('a[role="tab"][href^="/photo/"]').evaluate_all("els=>els.map(e=>({id:e.getAttribute('href'),name:e.querySelector('.txt_name')?.textContent.trim()||e.textContent.trim()}))")
         rows=[r for r in rows if re.fullmatch(r'/photo/[a-zA-Z0-9_=-]+',r['id']) and r['id']!='/photo/all' and r['name']!='전체']
         self.known={r['id']:r['name'] for r in rows}
+        metadata=self.chats()
         result=[]
         for r in rows[offset:offset+20]:
             self.check()
-            self.room(r['id'])
-            body=self.page.locator('main').inner_text()
-            match=re.search(r'[\d,]+개의 파일\s*/\s*[\d.]+\s*[KMGT]?B',body)
-            result.append({**r,'size':match.group() if match else '용량 확인 불가'})
-            self.state.update(rooms=list(result),message=f'방 용량 확인 중 · {len(result)} / {min(20,len(rows)-offset)}')
+            row=metadata.get(r['id'].rsplit('/',1)[-1])
+            if not row: raise ValueError('현재 계정의 채팅방 정보를 확인하지 못했습니다.')
+            amount=float(row['size'])
+            for unit in ('B','KB','MB','GB','TB'):
+                if amount<1024 or unit=='TB': break
+                amount/=1024
+            result.append({**r,'size':f'{int(row["count"]):,}개의 파일 / {amount:.1f}{unit}'})
         self.state.update(rooms=result,message='방과 날짜를 선택하세요.')
 
     def cards(self):
@@ -156,31 +207,37 @@ class Browser:
         return int(match.group(1).replace(',',''))
 
     def scan(self, rid, start, end):
-        self.room(rid)
-        total=self.file_count()
+        self.check()
+        if rid not in self.known:
+            raise ValueError('현재 계정에서 확인한 방만 선택할 수 있습니다.')
+        room=self.chats().get(rid.rsplit('/',1)[-1])
+        if not room: raise ValueError('현재 계정의 채팅방 정보를 확인하지 못했습니다.')
+        total=int(room['count'])
+        params={'chatId':room['chatId'],'verticalType':'MEDIA','fetchCount':'100','joined':str(room.get('joined',True)).lower(),'direction':'DESC'}
         found={}
         seen=set()
-        progressed=time.monotonic()
         while True:
             self.check()
-            cards=self.cards()
+            data=self.api('/v2/mediaFile/list',params)
+            if not isinstance(data,dict) or not isinstance(data.get('items'),list) or type(data.get('hasMore')) is not bool:
+                raise ValueError('사진 목록 정보 형식이 변경돼 중단했습니다.')
             before=len(seen)
-            for c in cards:
-                seen.add(c['id'])
-                m=re.fullmatch(r'(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})',c['date'] or '')
-                if not m:
-                    raise ValueError('파일 날짜를 확인할 수 없어 중단했습니다.')
-                day=date(*map(int,m.groups())).isoformat()
+            for item in data['items']:
+                if not isinstance(item,dict) or not isinstance(item.get('id'),str) or not re.fullmatch(r'[0-9a-f]{24}',item['id']) or item.get('hashedChatId')!=rid.rsplit('/',1)[-1]:
+                    raise ValueError('조회한 사진의 채팅방을 확인하지 못해 중단했습니다.')
+                try: day=datetime.fromtimestamp(int(item['createdAt'])/1000,timezone(timedelta(hours=9))).date().isoformat()
+                except (KeyError,TypeError,ValueError,OverflowError,OSError): raise ValueError('파일 날짜를 확인할 수 없어 중단했습니다.') from None
+                seen.add(item['id'])
                 if start<=day<=end:
-                    found[c['id']]=day
-            if len(seen)>before:
-                progressed=time.monotonic()
-            if len(seen)>=total:
+                    found[item['id']]=day
+            self.state.update(message=f'{self.known[rid]} · 목록 확인 {len(seen):,}/{max(total,len(seen)):,}개 · 대상 {len(found):,}개')
+            if not data['hasMore']:
+                if len(seen)<total: raise ValueError('방의 전체 파일 수와 조회 결과가 달라 중단했습니다. 다시 시도하세요.')
                 return found
-            if time.monotonic()-progressed>60:
-                raise ValueError('목록을 60초 동안 더 불러오지 못해 중단했습니다. 연결 상태를 확인하세요.')
-            self.state.update(message=f'{self.known[rid]} · 목록 확인 {len(seen):,}/{total:,}개 · 대상 {len(found):,}개')
-            self.scroll()
+            cursor=str(data['items'][-1].get('drawerId','')) if data['items'] else ''
+            if len(seen)==before or not cursor.isdigit() or cursor==params.get('offset'):
+                raise ValueError('다음 사진 목록을 확인하지 못해 중단했습니다.')
+            params['offset']=cursor
 
     def preview(self, rules):
         self.plan=[]
