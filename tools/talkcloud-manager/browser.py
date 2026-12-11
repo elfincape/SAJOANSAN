@@ -233,6 +233,7 @@ class Browser:
             self.state.update(message=f'{self.known[rid]} · 목록 확인 {len(seen):,}/{max(total,len(seen)):,}개 · 대상 {len(found):,}개')
             if not data['hasMore']:
                 if len(seen)<total: raise ValueError('방의 전체 파일 수와 조회 결과가 달라 중단했습니다. 다시 시도하세요.')
+                room['count']=str(len(seen))
                 return found
             cursor=str(data['items'][-1].get('drawerId','')) if data['items'] else ''
             if len(seen)==before or not cursor.isdigit() or cursor==params.get('offset'):
@@ -299,10 +300,11 @@ class Browser:
             if self.cancelled.is_set() or self.state.get('authenticated') is False:
                 raise ValueError(f'{error or "작업이 중지됐습니다."} 이전 확인 완료: {deleted:,}개')
             try:
-                current=self.chats().get(r['id'].rsplit('/',1)[-1])
-                present=self.scan(r['id'],'0001-01-01','9999-12-31',room=current or {**metadata,'count':'0'})
-            except ValueError:
-                raise ValueError(f'휴지통 이동 결과를 확인하지 못해 중단했습니다. 이전 확인 완료: {deleted:,}개') from None
+                # Room counters lag trash writes; use the validated pre-delete count.
+                expected=max(0,int(metadata['count'])-len(attempted))
+                present=self.scan(r['id'],'0001-01-01','9999-12-31',room={**metadata,'count':str(expected)})
+            except ValueError as cause:
+                raise ValueError(f'휴지통 이동 요청 대상 {len(attempted):,}개의 결과 확인을 중단했습니다. {cause} 이전 확인 완료: {deleted:,}개. 이미 이동된 파일이 있을 수 있습니다.') from None
             deleted+=len(attempted.difference(present))
             left=len(set(ids).intersection(present))
             if error or left:
